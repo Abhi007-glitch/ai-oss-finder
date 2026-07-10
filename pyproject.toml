@@ -1,0 +1,48 @@
+[project]
+name = "ai-oss-finder"
+version = "0.1.0"
+description = "GitHub-powered AI repository discovery platform"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi[standard]>=0.115.12",
+    "uvicorn>=0.34.0",
+    "pydantic>=2.11.3",
+    "pydantic-settings>=2.8.1",
+    "sqlalchemy>=2.0.0",
+    "psycopg2-binary>=2.9.10",
+    "alembic>=1.13.3",
+    "httpx>=0.28.1",
+    "tenacity>=8.2.0",
+    "python-dateutil>=2.9.0.post0",
+    "gradio>=4.0.0",
+    "opensearch-py>=2.4.0",
+]
+readme = "README.md"
+
+[dependency-groups]
+dev = [
+    "anyio[trio]>=4.9.0",
+    "asgi-lifespan>=2.1.0",
+    "mypy>=1.15.0",
+    "pre-commit>=4.2.0",
+    "pytest>=8.3.5",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=6.1.1",
+    "pytest-dotenv>=0.5.2",
+    "ruff>=0.11.5",
+]
+
+[tool.ruff]
+line-length = 130
+exclude = [".venv/**"]
+src = ["src", "tests"]
+lint.select = ["I"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+env_files = ".env.test"
+
+[tool.mypy]
+explicit_package_bases = true
+ignore_errors = true

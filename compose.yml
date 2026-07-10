@@ -1,0 +1,118 @@
+services:
+  api:
+    build: .
+    container_name: oss-api
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_DATABASE_URL=postgresql+psycopg2://oss_user:oss_password@postgres:5432/oss_db
+      - OPENSEARCH__HOST=http://opensearch:9200
+    networks:
+      - oss-network
+
+  airflow:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: oss-airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - AIRFLOW_HOME=/opt/airflow
+      - PYTHONPATH=/opt/airflow/src
+      - POSTGRES_DATABASE_URL=postgresql+psycopg2://oss_user:oss_password@postgres:5432/oss_db
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://oss_user:oss_password@postgres:5432/oss_db
+      - OPENSEARCH__HOST=http://opensearch:9200
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+      - ./src:/opt/airflow/src
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    networks:
+      - oss-network
+
+  opensearch:
+    image: opensearchproject/opensearch:2.19.0
+    container_name: oss-opensearch
+    environment:
+      - discovery.type=single-node
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - DISABLE_SECURITY_PLUGIN=true
+      - bootstrap.memory_lock=true
+      # At <=1GB heap OpenSearch uses Netty's NoDirectBuffers allocator; clients
+      # that advertise zstd then crash the channel in ZstdEncoder. Disabling HTTP
+      # response compression avoids the direct-buffer path. (Alternatively, raise
+      # the heap above 1g to switch to the direct-buffer-capable allocator.)
+      - http.compression=false
+    ports:
+      - "9200:9200"
+      - "9600:9600"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - oss-network
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: oss-postgres
+    environment:
+      - POSTGRES_DB=oss_db
+      - POSTGRES_USER=oss_user
+      - POSTGRES_PASSWORD=oss_password
+      - PGDATA=/var/lib/postgresql/data/pgdata
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oss_user -d oss_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - oss-network
+
+volumes:
+  postgres_data:
+  airflow_logs:
+  opensearch_data:
+
+networks:
+  oss-network:
+    driver: bridge
