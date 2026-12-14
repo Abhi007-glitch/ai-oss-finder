@@ -1,17 +1,55 @@
 import asyncio
 import base64
 import logging
-from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict
 
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from src.config import GitHubSettings
 from src.exceptions import GitHubAPIException, GitHubNotFoundError, GitHubRateLimitError
-from src.schemas.github.repo import GitHubRepoRaw
 
 logger = logging.getLogger(__name__)
+
+
+class _RateLimitGuard:
+    """Tracks one GitHub rate-limit pool from response headers.
+
+    Static per-call delays pace the steady state, but under concurrency they
+    can't enforce an hourly quota (5 workers x 0.75s ≈ 24k req/hr vs a 5k cap).
+    This guard reads `x-ratelimit-remaining`/`-reset` off every response and
+    parks callers until the window resets once the pool is nearly spent.
+    """
+
+    def __init__(self, name: str, floor: int = 50):
+        self.name = name
+        self.floor = floor
+        self.remaining: int | None = None
+        self.reset_at: float = 0.0
+        self._lock = asyncio.Lock()
+
+    def observe(self, headers: Any) -> None:
+        try:
+            self.remaining = int(headers["x-ratelimit-remaining"])
+            self.reset_at = float(headers["x-ratelimit-reset"])
+        except (KeyError, TypeError, ValueError):
+            pass  # endpoint didn't report limits — keep the previous view
+
+    async def wait_if_exhausted(self) -> None:
+        if self.remaining is None or self.remaining > self.floor:
+            return
+        async with self._lock:
+            # Re-check: a concurrent waiter may have already slept through the reset.
+            if self.remaining is None or self.remaining > self.floor:
+                return
+            sleep_for = max(0.0, self.reset_at - time.time()) + 1.0
+            logger.warning(
+                "%s pool nearly exhausted (%s left) — pausing %.0fs until reset",
+                self.name, self.remaining, sleep_for,
+            )
+            await asyncio.sleep(sleep_for)
+            self.remaining = None  # force a fresh observation after the reset
 
 
 class GitHubAPIClient:
@@ -29,19 +67,34 @@ class GitHubAPIClient:
             timeout=settings.timeout_seconds,
             follow_redirects=True,
         )
+        # One guard per independent GitHub quota pool.
+        self._search_guard = _RateLimitGuard("search", floor=5)
+        self._core_guard = _RateLimitGuard("core-rest")
+        self._graphql_guard = _RateLimitGuard("graphql")
 
-    async def _get(self, path: str, params: Dict[str, Any] | None = None) -> Any:
+    async def _pace(self, guard: _RateLimitGuard, delay: float) -> None:
+        await guard.wait_if_exhausted()
+        await asyncio.sleep(delay)
+
+    async def _get(self, path: str, params: Dict[str, Any] | None = None,
+                   headers: Dict[str, str] | None = None) -> httpx.Response:
         url = f"{self.base_url}{path}"
         try:
-            resp = await self._client.get(url, params=params)
+            resp = await self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as e:
             raise GitHubAPIException(f"HTTP error: {e}") from e
 
+        # Search responses report the search pool; everything else the core pool.
+        guard = self._search_guard if path.startswith("/search/") else self._core_guard
+        guard.observe(resp.headers)
+
         if resp.status_code == 429 or (resp.status_code == 403 and "rate limit" in resp.text.lower()):
-            reset_at = int(resp.headers.get("x-ratelimit-reset", 0))
-            raise GitHubRateLimitError(reset_at=reset_at)
+            raise GitHubRateLimitError(reset_at=int(resp.headers.get("x-ratelimit-reset", 0)))
         if resp.status_code == 404:
             raise GitHubNotFoundError(path)
+        # 304 is a successful conditional request — the caller decides what it means.
+        if resp.status_code == 304:
+            return resp
         if not resp.is_success:
             raise GitHubAPIException(f"GitHub API error {resp.status_code}: {resp.text}", status_code=resp.status_code)
 
@@ -61,7 +114,7 @@ class GitHubAPIClient:
         per_page: int = 100,
         page: int = 1,
     ) -> Dict[str, Any]:
-        await asyncio.sleep(self.settings.rate_limit_delay)
+        await self._pace(self._search_guard, self.settings.search_delay)
         resp = await self._get("/search/repositories", params={
             "q": query,
             "sort": sort,
@@ -71,109 +124,40 @@ class GitHubAPIClient:
         })
         return resp.json()
 
-    @retry(
-        retry=retry_if_exception_type(GitHubAPIException),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=30),
-        reraise=True,
-    )
-    async def get_repo(self, full_name: str) -> GitHubRepoRaw:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        resp = await self._get(f"/repos/{full_name}")
-        return GitHubRepoRaw(**resp.json())
-
-    async def get_contributors_count(self, full_name: str) -> int | None:
-        """Returns contributor count via X-Total-Count header trick (1 API call)."""
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            resp = await self._get(f"/repos/{full_name}/contributors", params={"per_page": 1, "anon": "false"})
-            total = resp.headers.get("x-total-count") or resp.headers.get("X-Total-Count")
-            return int(total) if total else None
-        except (GitHubNotFoundError, GitHubAPIException):
-            return None
-
-    async def get_releases(self, full_name: str, per_page: int = 10) -> Dict[str, Any]:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            resp = await self._get(f"/repos/{full_name}/releases", params={"per_page": per_page})
-            releases = resp.json()
-            return {
-                "count": len(releases),
-                "latest_tag": releases[0]["tag_name"] if releases else None,
-                "latest_date": releases[0]["published_at"] if releases else None,
-            }
-        except (GitHubNotFoundError, GitHubAPIException):
-            return {"count": 0, "latest_tag": None, "latest_date": None}
-
-    async def get_issue_counts(self, full_name: str) -> Dict[str, int]:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            open_resp = await self._get(f"/repos/{full_name}/issues", params={"state": "open", "per_page": 1})
-            closed_resp = await self._get(f"/repos/{full_name}/issues", params={"state": "closed", "per_page": 1})
-            open_count = int(open_resp.headers.get("x-total-count", 0) or 0)
-            closed_count = int(closed_resp.headers.get("x-total-count", 0) or 0)
-            return {"open": open_count, "closed": closed_count}
-        except (GitHubNotFoundError, GitHubAPIException):
-            return {"open": 0, "closed": 0}
-
-    async def check_ci_presence(self, full_name: str) -> bool:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            await self._get(f"/repos/{full_name}/contents/.github/workflows")
-            return True
-        except GitHubNotFoundError:
-            return False
-        except GitHubAPIException:
-            return False
-
-    async def get_languages(self, full_name: str) -> Dict[str, int]:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            resp = await self._get(f"/repos/{full_name}/languages")
-            return resp.json()
-        except (GitHubNotFoundError, GitHubAPIException):
-            return {}
-
-    async def get_org_data(self, org: str) -> Dict[str, Any]:
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            resp = await self._get(f"/orgs/{org}")
-            data = resp.json()
-            return {"is_verified": data.get("is_verified", False)}
-        except (GitHubNotFoundError, GitHubAPIException):
-            return {"is_verified": False}
-
-    async def get_readme(self, full_name: str) -> Dict[str, Any] | None:
+    async def get_readme(self, full_name: str, etag: str | None = None) -> Dict[str, Any] | None:
         """Fetch the repo's canonical README via the dedicated /readme endpoint.
 
         Resolves any README filename/case/location (README.md, readme.md,
         README.rst, docs/README.md, ...) — unlike an exact `HEAD:README.md`
-        path lookup. Returns {"sha", "size", "text"} or None if absent.
+        path lookup.
+
+        When `etag` is supplied it's sent as `If-None-Match`. GitHub answers an
+        unchanged README with `304 Not Modified`, which **does not count against
+        the rate limit** — the single biggest lever on enrichment throughput.
+
+        :returns: ``{"not_modified": True}`` if unchanged, ``None`` if absent,
+            else ``{"sha", "size", "text", "etag"}``.
         """
-        await asyncio.sleep(self.settings.rate_limit_delay)
+        await self._pace(self._core_guard, self.settings.rest_delay)
+        req_headers = {"If-None-Match": etag} if etag else None
         try:
-            resp = await self._get(f"/repos/{full_name}/readme")
+            resp = await self._get(f"/repos/{full_name}/readme", headers=req_headers)
         except (GitHubNotFoundError, GitHubAPIException):
             return None
+
+        if resp.status_code == 304:
+            return {"not_modified": True}
+
         data = resp.json()
         text: str | None = None
         if data.get("encoding") == "base64" and data.get("content"):
             text = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
-        return {"sha": data.get("sha"), "size": data.get("size", 0), "text": text}
-
-    async def get_readme_content(self, full_name: str) -> str | None:
-        """Download raw README content."""
-        await asyncio.sleep(self.settings.rate_limit_delay)
-        try:
-            resp = await self._client.get(
-                f"{self.base_url}/repos/{full_name}/readme",
-                headers={**self._client.headers, "Accept": "application/vnd.github.raw+json"},
-            )
-            if resp.is_success:
-                return resp.text
-        except httpx.HTTPError:
-            pass
-        return None
+        return {
+            "sha": data.get("sha"),
+            "size": data.get("size", 0),
+            "text": text,
+            "etag": resp.headers.get("etag"),
+        }
 
     @retry(
         retry=retry_if_exception_type(GitHubAPIException),
@@ -187,12 +171,14 @@ class GitHubAPIClient:
         Returns the raw payload ({"data": ..., "errors": [...]}). GraphQL returns
         HTTP 200 even for partial failures, so callers must inspect "errors".
         """
-        await asyncio.sleep(self.settings.rate_limit_delay)
+        await self._pace(self._graphql_guard, self.settings.graphql_delay)
         url = f"{self.base_url}/graphql"
         try:
             resp = await self._client.post(url, json={"query": query, "variables": variables or {}})
         except httpx.HTTPError as e:
             raise GitHubAPIException(f"HTTP error: {e}") from e
+
+        self._graphql_guard.observe(resp.headers)
 
         if resp.status_code == 429 or (resp.status_code == 403 and "rate limit" in resp.text.lower()):
             raise GitHubRateLimitError(reset_at=int(resp.headers.get("x-ratelimit-reset", 0)))
@@ -204,10 +190,6 @@ class GitHubAPIClient:
         if any(err.get("type") == "RATE_LIMITED" for err in payload.get("errors", [])):
             raise GitHubRateLimitError(reset_at=int(resp.headers.get("x-ratelimit-reset", 0)))
         return payload
-
-    async def get_rate_limit(self) -> Dict[str, Any]:
-        resp = await self._get("/rate_limit")
-        return resp.json()
 
     async def close(self) -> None:
         await self._client.aclose()

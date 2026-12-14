@@ -28,3 +28,10 @@ airflow/logs/
 Thumbs.db
 .idea/
 .vscode/
+
+# Summarizer batch state (scripts/summarize_repos.py)
+scripts/.summary_batch_state.json
+scripts/.summary_failures.json
+scripts/.summary_skip.txt
+scripts/.summarize_loop.log
+.venv-embed/

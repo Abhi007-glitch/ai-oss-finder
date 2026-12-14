@@ -14,9 +14,22 @@ logger = logging.getLogger(__name__)
 # repo carries a richer sub-selection (releases/issues/languages), which raises
 # the GraphQL point cost per node.
 GRAPHQL_BATCH_SIZE = 20
-# Bounded concurrency across batches/REST calls — stays clear of GitHub secondary
-# (abuse) rate limits during the long-running monthly job.
-MAX_CONCURRENT = 5
+
+
+def _max_concurrent() -> int:
+    """Bounded concurrency from the capacity profile (see src/config.py)."""
+    return get_settings().capacity.max_concurrent
+
+
+def _needs_languages(repo: Any) -> bool:
+    """True if this repo has no stored language breakdown yet.
+
+    `languages(first: 20)` costs ~20 GraphQL nodes/repo — by far the most
+    expensive part of the enrichment query — while a repo's language mix is
+    near-static. So we fetch it once (on first enrichment) and never refresh it,
+    rather than paying for it on every recurring pass. See docs/hld-ingestion-scalability.md (C4).
+    """
+    return not getattr(repo, "languages_breakdown", None)
 
 
 def _build_enrich_query(batch: list) -> str:
@@ -24,6 +37,7 @@ def _build_enrich_query(batch: list) -> str:
 
     Everything except contributor count is available on the GraphQL Repository
     type; contributor count has no GraphQL equivalent and stays on REST.
+    The `languages` block is included only for repos that don't have it yet.
     """
     fields = []
     for idx, repo in enumerate(batch):
@@ -32,6 +46,11 @@ def _build_enrich_query(batch: list) -> str:
             logger.warning("Skipping malformed full_name: %s", repo.full_name)
             continue
         owner, name = parts
+        languages_line = (
+            f"    languages(first: 20) {{ edges {{ size node {{ name }} }} }}\n"
+            if _needs_languages(repo)
+            else ""
+        )
         fields.append(
             f'  r{idx}: repository(owner: "{owner}", name: "{name}") {{\n'
             f"    databaseId\n"
@@ -39,7 +58,8 @@ def _build_enrich_query(batch: list) -> str:
             f"{{ totalCount nodes {{ tagName publishedAt }} }}\n"
             f"    openIssues: issues(states: OPEN) {{ totalCount }}\n"
             f"    closedIssues: issues(states: CLOSED) {{ totalCount }}\n"
-            f"    languages(first: 20) {{ edges {{ size node {{ name }} }} }}\n"
+            f"    mentionableUsers {{ totalCount }}\n"
+            f"{languages_line}"
             f"    owner {{ __typename ... on Organization {{ isVerified }} }}\n"
             f'    ci: object(expression: "HEAD:.github/workflows") {{ __typename }}\n'
             f"  }}"
@@ -50,7 +70,7 @@ def _build_enrich_query(batch: list) -> str:
 def _parse_enrich_node(node: Dict[str, Any]) -> Dict[str, Any]:
     """Map a GraphQL repository node onto the enrichment dict shape.
 
-    contributors_count is left as None here and filled from REST by the caller.
+    readme_meta is left as None here and filled from REST by the caller.
     """
     releases = node.get("releases") or {}
     release_nodes = releases.get("nodes") or []
@@ -60,16 +80,28 @@ def _parse_enrich_node(node: Dict[str, Any]) -> Dict[str, Any]:
     closed_count = (node.get("closedIssues") or {}).get("totalCount", 0) or 0
     total = open_count + closed_count
 
-    languages = {
-        edge["node"]["name"]: edge.get("size", 0)
-        for edge in (node.get("languages") or {}).get("edges", [])
-        if edge.get("node")
-    }
+    # None => not requested this pass (already stored), so the caller must leave
+    # the existing value alone. {} => requested but the repo genuinely has none.
+    languages_node = node.get("languages")
+    languages = (
+        {
+            edge["node"]["name"]: edge.get("size", 0)
+            for edge in languages_node.get("edges", [])
+            if edge.get("node")
+        }
+        if languages_node is not None
+        else None
+    )
 
     owner = node.get("owner") or {}
 
     return {
-        "contributors_count": None,  # filled from REST (no GraphQL equivalent)
+        # Proxy for contributor count (HLD C1): GitHub's GraphQL API has no
+        # `contributors` field, and the REST equivalent cost 1 call/repo — half
+        # the entire Core budget. mentionableUsers (contributors + participants)
+        # is close enough for a signal that saturates at 20 and only feeds the
+        # quality_tier label, never combined_score.
+        "contributors_count": (node.get("mentionableUsers") or {}).get("totalCount"),
         "release_count": releases.get("totalCount", 0),
         "latest_release_tag": latest.get("tagName"),
         "latest_release_date": latest.get("publishedAt"),
@@ -89,7 +121,7 @@ async def _fetch_graph_fields(client: Any, repos: list) -> Dict[str, Dict[str, A
     """GraphQL-batch the 6 fields available via GraphQL (~20 repos/request)."""
     results: Dict[str, Dict[str, Any]] = {}
     batches = [repos[i : i + GRAPHQL_BATCH_SIZE] for i in range(0, len(repos), GRAPHQL_BATCH_SIZE)]
-    sem = asyncio.Semaphore(MAX_CONCURRENT)
+    sem = asyncio.Semaphore(_max_concurrent())
 
     async def _run_batch(batch: list) -> None:
         # Aliases are positional (r0..rN), so index back to the originating repo.
@@ -111,46 +143,40 @@ async def _fetch_graph_fields(client: Any, repos: list) -> Dict[str, Dict[str, A
     return results
 
 
-async def _fetch_contributor_counts(client: Any, repos: list) -> Dict[str, int | None]:
-    """Concurrent REST fan-out for contributor counts (no GraphQL equivalent)."""
-    sem = asyncio.Semaphore(MAX_CONCURRENT)
-
-    async def _one(repo: Any) -> tuple:
-        async with sem:
-            return repo.full_name, await client.get_contributors_count(repo.full_name)
-
-    return dict(await asyncio.gather(*(_one(repo) for repo in repos)))
-
-
 async def _fetch_readmes(client: Any, repos: list) -> Dict[str, Dict[str, Any]]:
     """Concurrent REST fan-out for canonical READMEs (any filename/case/location).
 
     GraphQL can only do an exact-path `HEAD:README.md` lookup, which misses
     readme.md / README.rst / docs/README.md etc., so README content comes from
     the dedicated /readme endpoint instead.
+
+    Sends the stored ETag as `If-None-Match` (HLD C2): an unchanged README comes
+    back `304`, which costs no rate-limit quota at all. This is the only
+    remaining per-repo REST call, so making it conditional is what lifts the
+    enrichment ceiling from ~2,500 to ~50,000 repos/hour.
     """
-    sem = asyncio.Semaphore(MAX_CONCURRENT)
+    sem = asyncio.Semaphore(_max_concurrent())
 
     async def _one(repo: Any) -> tuple:
         async with sem:
-            return repo.full_name, await client.get_readme(repo.full_name)
+            etag = getattr(repo, "readme_etag", None)
+            return repo.full_name, await client.get_readme(repo.full_name, etag=etag)
 
     return dict(await asyncio.gather(*(_one(repo) for repo in repos)))
 
 
 async def _enrich_batch(client: Any, repos: list) -> Dict[str, Dict[str, Any]]:
-    """Fetch all enrichment fields: GraphQL for the 6 it supports, REST for the rest.
+    """Fetch all enrichment fields: GraphQL for everything it supports, plus one
+    conditional REST call per repo for the README.
 
-    The GraphQL point pool and the Core REST pool are independent, so the three
-    fetch phases run concurrently. Returns {full_name: enrichment_dict}.
+    The GraphQL point pool and the Core REST pool are independent, so both
+    phases run concurrently. Returns {full_name: enrichment_dict}.
     """
-    graph_data, contrib_counts, readmes = await asyncio.gather(
+    graph_data, readmes = await asyncio.gather(
         _fetch_graph_fields(client, repos),
-        _fetch_contributor_counts(client, repos),
         _fetch_readmes(client, repos),
     )
     for full_name, data in graph_data.items():
-        data["contributors_count"] = contrib_counts.get(full_name)
         data["readme_meta"] = readmes.get(full_name)
     return graph_data
 
@@ -171,7 +197,7 @@ def enrich_all_repos(**context: Any) -> Dict[str, Any]:
     CI, languages, org verification, README SHA) + full score recompute."""
     client, _, scorer, db = get_cached_services()
     settings = get_settings()
-    limit = settings.github.enrichment_batch_limit
+    limit = settings.capacity.enrichment_batch_limit
 
     with db.get_session() as session:
         repo_repo = RepoRepository(session)
@@ -196,12 +222,17 @@ def enrich_all_repos(**context: Any) -> Dict[str, Any]:
             repo.total_issues = data["total_issues"]
             repo.issue_resolution_rate = data["issue_resolution_rate"]
             repo.has_ci = data["has_ci"]
-            repo.languages_breakdown = data["languages_breakdown"]
+            # Only written on first enrichment (None = not fetched this pass).
+            if data["languages_breakdown"] is not None:
+                repo.languages_breakdown = data["languages_breakdown"]
             repo.is_org_verified = data["is_org_verified"]
 
             # README SHA gate — flag for re-download/re-chunk when it changed (Phase 2).
+            # A `not_modified` result is a 304: nothing changed and no quota was
+            # spent, so there is nothing to update.
             readme_meta = data.get("readme_meta")
-            if readme_meta:
+            if readme_meta and not readme_meta.get("not_modified"):
+                repo.readme_etag = readme_meta.get("etag")
                 new_sha = readme_meta.get("sha")
                 repo.readme_size_bytes = readme_meta.get("size")
                 repo.readme_check_date = now
@@ -236,6 +267,9 @@ def enrich_all_repos(**context: Any) -> Dict[str, Any]:
             )
             repo_repo.update_scores(repo.id, scores)
             repo.last_crawled_at = now
+            # Close the change-gate: this repo is enriched as of its current
+            # pushed_at, so it won't be re-fetched until it's pushed to again.
+            repo.last_enriched_push_at = repo.pushed_at
             updated += 1
 
         session.commit()

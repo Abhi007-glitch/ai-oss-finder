@@ -16,7 +16,15 @@ logger = logging.getLogger(__name__)
 # GraphQL lets us read many repos per request. Each repo is an aliased
 # `repository(...)` field; databaseId == the REST id we store as github_id.
 GRAPHQL_BATCH_SIZE = 100      # aliased lookups per request
-MAX_CONCURRENT_BATCHES = 5    # bounded concurrency, stays clear of secondary limits
+
+
+def _parse_dt(value: Any) -> dt | None:
+    if not value:
+        return None
+    try:
+        return dt.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
 
 
 def _build_star_query(batch: list) -> str:
@@ -24,6 +32,9 @@ def _build_star_query(batch: list) -> str:
 
     Owner/name only contain [A-Za-z0-9._-] (GitHub handle rules), so they need
     no GraphQL string escaping. Repos that can't be split are dropped here.
+
+    `pushedAt` rides along free (a scalar on an already-batched query) and makes
+    this DAG double as the change-detection feed for enrichment — see HLD C3.
     """
     fields = []
     for idx, repo in enumerate(batch):
@@ -33,21 +44,22 @@ def _build_star_query(batch: list) -> str:
             continue
         owner, name = parts
         fields.append(
-            f'  r{idx}: repository(owner: "{owner}", name: "{name}") {{ databaseId stargazerCount }}'
+            f'  r{idx}: repository(owner: "{owner}", name: "{name}") '
+            f"{{ databaseId stargazerCount pushedAt }}"
         )
     return "query {\n" + "\n".join(fields) + "\n}"
 
 
-async def _fetch_star_counts(client: Any, repos: list, rate_delay: float) -> Dict[int, int]:
-    """Batch-fetch current star counts via GraphQL (~100 repos/request).
+async def _fetch_star_counts(client: Any, repos: list) -> Dict[int, Dict[str, Any]]:
+    """Batch-fetch star counts + pushedAt via GraphQL (~100 repos/request).
 
-    Returns {github_id: star_count}. Repos that 404 (renamed/deleted) come back
-    as a null node plus a partial error and are simply omitted — same effect as
-    the previous per-repo REST loop, but at a fraction of the API cost.
+    Returns {github_id: {"stars": int, "pushed_at": str|None}}. Repos that 404
+    (renamed/deleted) come back as a null node plus a partial error and are
+    simply omitted.
     """
-    results: Dict[int, int] = {}
+    results: Dict[int, Dict[str, Any]] = {}
     batches = [repos[i : i + GRAPHQL_BATCH_SIZE] for i in range(0, len(repos), GRAPHQL_BATCH_SIZE)]
-    sem = asyncio.Semaphore(MAX_CONCURRENT_BATCHES)
+    sem = asyncio.Semaphore(get_settings().capacity.max_concurrent)
 
     async def _run_batch(batch: list) -> None:
         query = _build_star_query(batch)
@@ -66,7 +78,7 @@ async def _fetch_star_counts(client: Any, repos: list, rate_delay: float) -> Dic
             db_id = node.get("databaseId")
             stars = node.get("stargazerCount")
             if db_id is not None and stars is not None:
-                results[db_id] = stars
+                results[db_id] = {"stars": stars, "pushed_at": node.get("pushedAt")}
 
     await asyncio.gather(*(_run_batch(batch) for batch in batches))
     logger.info("Fetched stars for %d/%d repos across %d GraphQL batches", len(results), len(repos), len(batches))
@@ -82,17 +94,34 @@ def collect_star_snapshots(**context: Any) -> Dict[str, Any]:
 
     with db.get_session() as session:
         repo_repo = RepoRepository(session)
-        repos = repo_repo.get_all_active()
-        logger.info("Collecting star snapshots for %d repos", len(repos))
+        # This DAG is the change-detection feed, so it must see the whole
+        # catalog. The cap is profile-driven and truncation is logged loudly —
+        # it used to be a silent default that would quietly stop covering
+        # repos past 10,000.
+        repo_cap = settings.capacity.snapshot_repo_limit
+        repos = repo_repo.get_all_active(limit=repo_cap)
+        if len(repos) >= repo_cap:
+            logger.error(
+                "Snapshot catalog TRUNCATED at %d repos — repos beyond this are not "
+                "being snapshotted or change-detected. Raise CAPACITY__SNAPSHOT_REPO_LIMIT "
+                "or move to a larger capacity profile.", repo_cap,
+            )
+        logger.info("Collecting star snapshots for %d repos (cap=%d)", len(repos), repo_cap)
 
-        # Fetch current star counts
-        star_counts = asyncio.run(_fetch_star_counts(client, repos, settings.github.rate_limit_delay))
+        # Fetch current star counts + pushedAt (the change-detection feed)
+        star_data = asyncio.run(_fetch_star_counts(client, repos))
 
         updated = 0
         for repo in repos:
-            current_stars = star_counts.get(repo.github_id)
-            if current_stars is None:
+            entry = star_data.get(repo.github_id)
+            if entry is None:
                 continue
+            current_stars = entry["stars"]
+
+            # Keep pushed_at fresh — enrichment's change gate reads it.
+            pushed_at = _parse_dt(entry.get("pushed_at"))
+            if pushed_at is not None:
+                repo.pushed_at = pushed_at
 
             # Store today's snapshot
             repo_repo.insert_star_snapshot(repo.id, repo.full_name, current_stars, today)

@@ -13,6 +13,7 @@ from typing import Any, Dict
 
 from github_ingestion.common import get_cached_services
 
+from src.config import get_settings
 from src.repositories.repo import RepoRepository
 from src.services.indexing.markdown_parser import parse_readme_sections
 from src.services.indexing.readme_chunker import ReadmeChunker
@@ -20,19 +21,18 @@ from src.services.indexing.readme_signals import extract_readme_signals
 
 logger = logging.getLogger(__name__)
 
-# How many repos to chunk per run. Pure-CPU/DB work, so this is a throughput
-# guard for the run length, not an API-budget guard.
-READMES_PER_RUN = 200
-
 
 def chunk_unprocessed_readmes(**context: Any) -> Dict[str, Any]:
     _, _, _, db = get_cached_services()
+    # Per-run volume comes from the capacity profile (see src/config.py).
+    # Pure CPU/DB work, so this bounds run length, not API spend.
+    limit = get_settings().capacity.chunk_batch_limit
     chunker = ReadmeChunker()
 
     with db.get_session() as session:
         repo_repo = RepoRepository(session)
-        repos = repo_repo.get_repos_for_readme_chunking(limit=READMES_PER_RUN)
-        logger.info("Chunking READMEs for %d repos", len(repos))
+        repos = repo_repo.get_repos_for_readme_chunking(limit=limit)
+        logger.info("Chunking READMEs for %d repos (capacity limit=%d)", len(repos), limit)
 
         processed = 0
         total_chunks = 0

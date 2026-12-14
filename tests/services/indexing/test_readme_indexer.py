@@ -61,3 +61,41 @@ def test_embedding_count_mismatch_is_an_error():
     assert stats["errors"] == 1
     assert stats["chunks_indexed"] == 0
     os_client.bulk_index_chunks.assert_not_called()    # never index a mismatch
+
+
+SUMMARIES = {"technical_summary": "owner/repo is a Python tool ...", "functional_summary": "Use owner/repo when ..."}
+META_WITH_DOMAIN = {**REPO_META, "use_domain": ["Healthcare", "Software Development"]}
+
+
+def test_full_index_adds_one_doc_per_summary():
+    svc, emb, os_client = _service([[0.1] * 1024] * 4)
+    stats = asyncio.run(svc.index_repo(META_WITH_DOMAIN, CHUNKS, summaries=SUMMARIES))
+
+    assert stats["chunks_indexed"] == 4 and stats["errors"] == 0
+    texts = emb.embed_passages.call_args[0][0]
+    assert texts[2:] == [SUMMARIES["technical_summary"], SUMMARIES["functional_summary"]]
+    docs = os_client.bulk_index_chunks.call_args[0][0]
+    assert [d["doc_type"] for d in docs] == ["readme_chunk", "readme_chunk", "technical_summary", "functional_summary"]
+    assert docs[2]["chunk_index"] is None and docs[2]["chunk_text"] == SUMMARIES["technical_summary"]
+    assert docs[3]["section_title"] == "Functional summary"
+    assert all(d["use_domain"] == ["Healthcare", "Software Development"] for d in docs)
+    os_client.delete_repo_chunks.assert_called_once_with("id-1")      # full replace
+
+
+def test_summaries_only_reembeds_just_the_summaries():
+    svc, emb, os_client = _service([[0.1] * 1024] * 2)
+    stats = asyncio.run(svc.index_repo(META_WITH_DOMAIN, [], summaries=SUMMARIES, summaries_only=True))
+
+    assert stats["chunks_indexed"] == 2
+    assert emb.embed_passages.call_args[0][0] == list(SUMMARIES.values())  # no README chunks re-embedded
+    # Only the old summary docs are replaced; chunk docs just get use_domain.
+    os_client.delete_repo_chunks.assert_called_once_with("id-1", doc_types=("technical_summary", "functional_summary"))
+    os_client.update_repo_fields.assert_called_once_with("id-1", {"use_domain": ["Healthcare", "Software Development"]})
+
+
+def test_empty_summaries_are_skipped():
+    svc, emb, os_client = _service([[0.1] * 1024] * 2)
+    asyncio.run(svc.index_repo(REPO_META, CHUNKS, summaries={"technical_summary": "  ", "functional_summary": None}))
+
+    docs = os_client.bulk_index_chunks.call_args[0][0]
+    assert [d["doc_type"] for d in docs] == ["readme_chunk", "readme_chunk"]

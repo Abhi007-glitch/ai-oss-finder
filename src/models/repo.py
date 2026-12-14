@@ -3,7 +3,12 @@ from datetime import datetime, timezone
 
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Date, DateTime, Float, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
+
 from src.db.interfaces.postgresql import Base
+
+# embedding_dirty_reason when only the LLM summaries changed: the README chunks
+# are already indexed, so Phase 3 re-embeds just the summary docs.
+SUMMARY_DIRTY_REASON = "summary_updated"
 
 
 def _now() -> datetime:
@@ -41,12 +46,23 @@ class GitHubRepo(Base):
     readme_processed = Column(Boolean, default=False)
     readme_process_date = Column(DateTime)
     readme_sha = Column(String(40))
+    # Sent as If-None-Match so an unchanged README returns 304 (no quota cost).
+    readme_etag = Column(String(255))
     readme_size_bytes = Column(Integer)
     readme_check_date = Column(DateTime)
     readme_has_demo_link = Column(Boolean, default=False)
     readme_has_comparison = Column(Boolean, default=False)
     readme_detected_deps = Column(JSON, default=list)
     readme_badge_info = Column(JSON, default=dict)
+
+    # LLM README profile, written by scripts/summarize_repos.py (synced from
+    # github_repos_summarized). summary_readme_sha != readme_sha means stale.
+    technical_summary = Column(Text)
+    functional_summary = Column(Text)
+    use_domain = Column(JSONB, default=list)
+    summary_model = Column(String(100))
+    summary_readme_sha = Column(String(40))
+    summary_generated_at = Column(DateTime)
 
     # Popularity
     current_stars = Column(Integer, default=0)
@@ -101,6 +117,9 @@ class GitHubRepo(Base):
     # Housekeeping
     discovery_source = Column(String(50), default="github_search")
     last_crawled_at = Column(DateTime)
+    # pushed_at as of the last enrichment. A repo whose pushed_at hasn't advanced
+    # past this can't have new releases/issues/CI/README, so enrichment skips it.
+    last_enriched_push_at = Column(DateTime)
     github_created_at = Column(DateTime)
     github_updated_at = Column(DateTime)
     created_at = Column(DateTime, default=_now)
@@ -108,6 +127,7 @@ class GitHubRepo(Base):
 
     __table_args__ = (
         Index("ix_github_repos_domain_tags", "domain_tags", postgresql_using="gin"),
+        Index("ix_github_repos_use_domain", "use_domain", postgresql_using="gin"),
     )
 
 

@@ -1,7 +1,6 @@
 import re
 from typing import Dict, List, Tuple
 
-
 # topic → domain (confidence 0.95)
 TOPIC_DOMAIN_MAP: Dict[str, str] = {
     "llm": "llm_applications", "large-language-model": "llm_applications",

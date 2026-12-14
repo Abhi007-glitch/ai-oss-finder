@@ -20,6 +20,17 @@ async def health_check(request: Request) -> HealthResponse:
         services["database"] = ServiceStatus(status="unhealthy", message=str(e))
         overall_status = "degraded"
 
+    opensearch = getattr(request.app.state, "opensearch", None)
+    if opensearch is not None:
+        stats = opensearch.get_index_stats()
+        if opensearch.health_check() and stats.get("exists"):
+            services["opensearch"] = ServiceStatus(
+                status="healthy", message=f"{stats['index_name']}: {stats['document_count']} docs"
+            )
+        else:
+            services["opensearch"] = ServiceStatus(status="unhealthy", message=stats.get("error") or "index missing")
+            overall_status = "degraded"
+
     from src.config import get_settings
     settings = get_settings()
 

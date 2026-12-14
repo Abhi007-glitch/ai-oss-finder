@@ -1,0 +1,28 @@
+INFO:     Started server process [47552]
+INFO:     Waiting for application startup.
+INFO:src.db.interfaces.postgresql:Attempting to connect to PostgreSQL at: 127.0.0.1:5432/oss_db
+INFO:src.db.interfaces.postgresql:Database connection test successful
+INFO:src.db.interfaces.postgresql:All tables already exist - no new tables created
+INFO:src.db.interfaces.postgresql:PostgreSQL database initialized successfully
+INFO:src.db.interfaces.postgresql:Database: oss_db
+INFO:src.db.interfaces.postgresql:Total tables: log, dag_priority_parsing_request, job, slot_pool, callback_request, dag_code, dag_pickle, ab_user, ab_register_user, connection, sla_miss, variable, import_error, serialized_dag, dataset_alias, dataset_alias_dataset, dataset, dataset_alias_dataset_event, dataset_event, dag_schedule_dataset_alias_reference, dag, dag_schedule_dataset_reference, task_outlet_dataset_reference, dataset_dag_run_queue, log_template, dag_run, dag_tag, dag_owner_attributes, ab_permission, ab_permission_view, ab_view_menu, ab_user_role, ab_role, dag_warning, dagrun_dataset_event, trigger, task_instance, dag_run_note, ab_permission_view_role, rendered_task_instance_fields, task_fail, task_map, task_reschedule, xcom, task_instance_note, task_instance_history, session, alembic_version, repo_star_snapshots, embedding_budget, topic_crawl_state, repo_readme_chunks, github_repos_summarized, github_repos
+INFO:src.db.interfaces.postgresql:Database connection established
+INFO:src.services.opensearch.client:OpenSearch client initialized with host: http://127.0.0.1:9200 (index=ai-oss-repos-chunks)
+INFO:src.services.embeddings.jina_client:Jina embeddings client initialized
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+INFO:opensearch:HEAD http://127.0.0.1:9200/ai-oss-repos-chunks [status:200 request:0.004s]
+INFO:opensearch:GET http://127.0.0.1:9200/ai-oss-repos-chunks/_stats [status:200 request:0.003s]
+INFO:opensearch:GET http://127.0.0.1:9200/_cluster/health [status:200 request:0.002s]
+INFO:     127.0.0.1:59012 - "GET /api/v1/health HTTP/1.1" 200 OK
+INFO:opensearch:HEAD http://127.0.0.1:9200/ai-oss-repos-chunks [status:200 request:0.002s]
+INFO:opensearch:GET http://127.0.0.1:9200/ai-oss-repos-chunks/_stats [status:200 request:0.002s]
+INFO:opensearch:GET http://127.0.0.1:9200/_cluster/health [status:200 request:0.002s]
+INFO:     127.0.0.1:59014 - "GET /api/v1/health HTTP/1.1" 200 OK
+INFO:httpx:HTTP Request: POST https://api.jina.ai/v1/embeddings "HTTP/1.1 200 OK"
+INFO:opensearch:POST http://127.0.0.1:9200/_msearch [status:200 request:3.388s]
+WARNING:urllib3.connectionpool:Connection pool is full, discarding connection: 127.0.0.1. Connection pool size: 1
+INFO:opensearch:POST http://127.0.0.1:9200/ai-oss-repos-chunks/_search?search_pipeline=hybrid-rrf-pipeline [status:200 request:3.394s]
+INFO:claude_agent_sdk._internal.transport.subprocess_cli:Using bundled Claude Code CLI: E:\Abhinav\RAG\week5\ai-oss-finder\.venv\Lib\site-packages\claude_agent_sdk\_bundled\claude.exe
+INFO:src.services.llm.claude_code_client:Claude Code answer: model=claude-sonnet-5-5 turns=2 duration=9216ms usage={'input_tokens': 2, 'cache_creation_input_tokens': 5311, 'cache_read_input_tokens': 0, 'output_tokens': 1028, 'output_tokens_details': {'thinking_tokens': 0}, 'server_tool_use': {'web_search_requests': 0, 'web_fetch_requests': 0}, 'service_tier': 'standard', 'cache_creation': {'ephemeral_1h_input_tokens': 5311, 'ephemeral_5m_input_tokens': 0}, 'inference_geo': 'global', 'iterations': [{'input_tokens': 2, 'output_tokens': 1028, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 5311, 'cache_creation': {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 5311}, 'type': 'message'}], 'speed': 'standard', 'fallback_credit': None}
+INFO:     127.0.0.1:59015 - "POST /api/v1/ask HTTP/1.1" 200 OK

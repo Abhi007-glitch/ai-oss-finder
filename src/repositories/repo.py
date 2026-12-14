@@ -1,15 +1,22 @@
 import hashlib
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional, Set
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from src.models.repo import EmbeddingBudget, GitHubRepo, RepoReadmeChunk, RepoStarSnapshot, TopicCrawlState
+from src.models.repo import (
+    SUMMARY_DIRTY_REASON,
+    EmbeddingBudget,
+    GitHubRepo,
+    RepoReadmeChunk,
+    RepoStarSnapshot,
+    TopicCrawlState,
+)
 from src.schemas.github.repo import RepoCreate
 from src.schemas.indexing.models import ReadmeChunk
 from src.schemas.scoring.models import ScoreComponents
@@ -137,6 +144,12 @@ class RepoRepository:
             select(GitHubRepo).where(GitHubRepo.full_name == full_name)
         ).first()
 
+    def get_by_ids(self, repo_ids: List[UUID]) -> List[GitHubRepo]:
+        """Repos for the given ids, in one query (order not guaranteed)."""
+        if not repo_ids:
+            return []
+        return list(self.session.scalars(select(GitHubRepo).where(GitHubRepo.id.in_(repo_ids))).all())
+
     def get_all_active(self, limit: int = 10000) -> List[GitHubRepo]:
         return list(self.session.scalars(
             select(GitHubRepo).where(GitHubRepo.is_active == True).limit(limit)
@@ -146,11 +159,31 @@ class RepoRepository:
         rows = self.session.execute(select(GitHubRepo.github_id)).all()
         return {row[0] for row in rows}
 
-    def get_needs_enrichment(self, limit: int = 300) -> List[GitHubRepo]:
-        """Active repos ordered stalest-first — used by the monthly enrichment DAG."""
+    def get_needs_enrichment(self, limit: int = 300, full_sweep_days: int = 90) -> List[GitHubRepo]:
+        """Active repos needing enrichment, stalest-first (HLD C3 change-gate).
+
+        A repo whose `pushed_at` hasn't advanced past `last_enriched_push_at`
+        cannot have new releases, issues, CI or README — re-fetching it is
+        provably wasted work, so it's skipped. Three cases still qualify:
+
+        1. never enriched (`last_enriched_push_at IS NULL`),
+        2. pushed since the last enrichment,
+        3. not crawled in `full_sweep_days` — the safety net that catches
+           push-less changes (archived, renamed, org verification) and any repo
+           stranded by a missed `pushed_at` update.
+        """
+        stale_before = datetime.now(timezone.utc) - timedelta(days=full_sweep_days)
         return list(self.session.scalars(
             select(GitHubRepo)
-            .where(GitHubRepo.is_active == True)
+            .where(
+                GitHubRepo.is_active == True,  # noqa: E712
+                or_(
+                    GitHubRepo.last_enriched_push_at.is_(None),
+                    GitHubRepo.pushed_at > GitHubRepo.last_enriched_push_at,
+                    GitHubRepo.last_crawled_at.is_(None),
+                    GitHubRepo.last_crawled_at < stale_before,
+                ),
+            )
             .order_by(GitHubRepo.last_crawled_at.asc().nulls_first())
             .limit(limit)
         ).all())
@@ -159,7 +192,13 @@ class RepoRepository:
         return list(self.session.scalars(
             select(GitHubRepo)
             .where(GitHubRepo.needs_reembedding == True)
-            .order_by(GitHubRepo.combined_score.desc().nulls_last())
+            # Summarized repos first: they get the richer summary docs, and
+            # summary-only refreshes are cheap (~1.6K tokens vs ~6.5K full).
+            .order_by(
+                (GitHubRepo.embedding_dirty_reason == SUMMARY_DIRTY_REASON).desc().nulls_last(),
+                GitHubRepo.technical_summary.is_(None).asc(),
+                GitHubRepo.combined_score.desc().nulls_last(),
+            )
             .limit(limit)
         ).all())
 
@@ -235,6 +274,15 @@ class RepoRepository:
         repo.needs_reembedding = False
         repo.embedding_dirty_reason = None
         repo.embedding_updated_at = datetime.now(timezone.utc)
+
+    def get_embedding_tokens_this_month(self) -> int:
+        """Month-to-date embedding tokens, used to enforce a free-tier budget."""
+        first_of_month = date.today().replace(day=1)
+        total = self.session.scalar(
+            select(func.coalesce(func.sum(EmbeddingBudget.tokens_used), 0))
+            .where(EmbeddingBudget.date >= first_of_month)
+        )
+        return int(total or 0)
 
     def record_embedding_budget(self, repos_refreshed: int, tokens_used: int = 0) -> None:
         """Accumulate today's embedding usage (best-effort budget tracking)."""

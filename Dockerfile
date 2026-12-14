@@ -23,7 +23,9 @@ RUN pip install --no-cache-dir --upgrade pip \
         "alembic>=1.13.3" \
         "httpx>=0.28.1" \
         "tenacity>=8.2.0" \
-        "python-dateutil>=2.9.0.post0"
+        "python-dateutil>=2.9.0.post0" \
+        "opensearch-py>=2.4.0" \
+        "groq>=1.7.0"
 
 COPY src /app/src
 
